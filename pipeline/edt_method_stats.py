@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+from edt_junit import write_method_report
 from ef_check import prepare_workspace, run_cli
 from efgen.bsl import parse_module
 from efgen.gitutil import Repo
@@ -87,6 +88,7 @@ def snapshot(repo, sha, methods):
     command = f'validate --file "{tsv}" --project-list "{project}"'
     if run_cli(cli, workspace, [command], str(OUT / "validate.edtsh"), 7200, args):
         raise RuntimeError("Ошибка validate")
+    messages = defaultdict(list)
     seen_plugin = False
     with tsv.open(encoding="utf-8-sig", newline="") as f:
         for row in csv.reader(f, delimiter="\t"):
@@ -96,11 +98,14 @@ def snapshot(repo, sha, methods):
             for start, end, method in methods.get(row[5], []):
                 n = re.search(r"\d+", row[6])
                 if n and start <= int(n[0]) <= end:
+                    messages[method["module"], start].append(
+                        f"{row[6]} | {row[1]} | {row[2]} | {row[4]}: {row[7]}")
                     method["count"] += 1
                     method["severity"][row[1]] += 1
                     method["category"][row[2]] += 1
     if not seen_plugin:
         raise RuntimeError("Полный отчёт EDT не содержит диагностик коннектора")
+    write_method_report(OUT / "junit", sha, methods, messages)
     c = repo.commit(sha)
     return dict(schema=1, commit=sha, author=c.author, commit_date=c.iso_date,
                 job=int(ENV["CI_JOB_ID"]), methods=[m for group in methods.values() for _, _, m in group])
@@ -188,6 +193,10 @@ def main():
             methods = touched(repo, sha)
             if methods:
                 pending[sha] = methods
+    for sha, methods in pending.items():
+        write_method_report(OUT / "junit", sha, methods)
+    if not pending:
+        write_method_report(OUT / "junit", head, {})
     render(history, pending)
     # Оставляем время на выгрузку артефактов; в расписании остаток очереди
     # попадёт в следующий запуск. Первому снимку даём всё доступное окно.

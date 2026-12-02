@@ -494,7 +494,10 @@ variables:
     - if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   artifacts:
     when: always
+    reports:
+      junit: build/quality/junit/*.xml
     paths:
+      - build/quality/junit/*.xml
       - build/quality/report.txt
       - build/quality/report.html
     expire_in: 1 year
