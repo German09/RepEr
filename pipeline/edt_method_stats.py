@@ -1,11 +1,10 @@
-"""Снимки EDT по изменённым методам и месячная сводка для GitLab."""
+"""Снимки EDT и отчёт JUnit по изменённым методам для GitLab."""
 import csv
 import json
 import os
 import re
 import subprocess
 import time
-from html import escape
 from collections import Counter, defaultdict
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -105,8 +104,8 @@ def snapshot(repo, sha, methods):
                     method["category"][row[2]] += 1
     if not seen_plugin:
         raise RuntimeError("Полный отчёт EDT не содержит диагностик коннектора")
-    write_method_report(OUT / "junit", sha, methods, messages)
     c = repo.commit(sha)
+    write_method_report(OUT / "junit", c, methods, messages)
     return dict(schema=1, commit=sha, author=c.author, commit_date=c.iso_date,
                 job=int(ENV["CI_JOB_ID"]), methods=[m for group in methods.values() for _, _, m in group])
 
@@ -119,62 +118,23 @@ def api(path, data=None):
         return response.read()
 
 
-def snapshots():
-    result = {}
+def published_commits():
+    result = set()
     page = 1
     while True:
         packages = json.loads(api(f"packages?package_type=generic&package_name={PACKAGE}&per_page=100&page={page}"))
         for item in packages:
             if item["name"] == PACKAGE:
-                sha = item["version"]
-                result[sha] = json.loads(api(f"packages/generic/{PACKAGE}/{sha}/snapshot.json"))
+                result.add(item["version"])
         if len(packages) < 100:
             return result
         page += 1
 
 
-def render(history, pending=()):
-    months = defaultdict(dict)
-    for s in sorted(history.values(), key=lambda s: (s["commit_date"], s["commit"])):
-        month = s["commit_date"][:7]
-        for m in s["methods"]:
-            module = m["module"]
-            if "/" not in module:  # первый снимок EF содержит имя общего модуля
-                module = f"{SRC}/CommonModules/{module}/Module.bsl"
-            months[month][s["author"], module, m["method"]] = m, s
-    lines = ["Статистика EDT по изменённым методам", "",
-             "За месяц у каждого автора учитывается последнее состояние каждого затронутого метода.", ""]
-    html = ['<!doctype html><html lang="ru"><meta charset="utf-8"><title>Статистика EDT</title>',
-            '<style>body{font:16px system-ui;margin:2rem}table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:.4em;text-align:left}</style>',
-            '<h1>Статистика EDT</h1>', '<p>' + lines[2] + '</p>']
-    if pending:
-        note = "Отчёт частичный. Ожидают проверки: " + ", ".join(sha[:10] for sha in pending)
-        lines.extend([note, ""])
-        html.append(f"<p>{escape(note)}</p>")
-    for month in sorted(months, reverse=True):
-        lines.append(month)
-        html.append(f'<h2>{escape(month)}</h2>')
-        rows = months[month]
-        for author in sorted({k[0] for k in rows}, key=lambda a: -sum(m["count"] for k,(m,s) in rows.items() if k[0]==a)):
-            items = [(mod, name, m, s) for (a,mod,name),(m,s) in rows.items() if a==author and m["count"]]
-            lines.append(f'{author}: методов с замечаниями {len(items)}, замечаний {sum(m["count"] for _,_,m,_ in items)}')
-            html.append('<h3>' + escape(lines[-1]) + '</h3>')
-            html.append('<table><tr><th>Модуль<th>Метод<th>Замечаний<th>Категории<th>Коммит</tr>')
-            for mod, name, m, s in sorted(items, key=lambda r: -r[2]["count"]):
-                cats = ", ".join(f"{k}: {v}" for k,v in m["category"].items())
-                lines.append(f'  {mod} • {name}: {m["count"]} ({cats}) • {s["commit"][:10]}')
-                cells = (mod, name, str(m["count"]), cats, s["commit"][:10])
-                html.append('<tr>' + ''.join('<td>' + escape(value) + '</td>' for value in cells) + '</tr>')
-            html.append('</table>')
-        lines.append("")
-    (OUT / "report.txt").write_text("\n".join(lines), encoding="utf-8")
-    (OUT / "report.html").write_text("\n".join(html + ['</html>']), encoding="utf-8")
-
-
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
-    history = snapshots()
+    published = published_commits()
     repo = Repo(ENV["EF_MIRROR"])
     head, base = ENV["CI_COMMIT_SHA"], ENV["CI_COMMIT_BEFORE_SHA"]
     if ENV.get("CI_PIPELINE_SOURCE") == "schedule":
@@ -189,15 +149,14 @@ def main():
                                        base + ".." + head], text=True).splitlines()
     pending = {}
     for sha in commits:
-        if sha not in history:
+        if sha not in published:
             methods = touched(repo, sha)
             if methods:
                 pending[sha] = methods
     for sha, methods in pending.items():
-        write_method_report(OUT / "junit", sha, methods)
+        write_method_report(OUT / "junit", repo.commit(sha), methods)
     if not pending:
-        write_method_report(OUT / "junit", head, {})
-    render(history, pending)
+        write_method_report(OUT / "junit", repo.commit(head), {})
     # Оставляем время на выгрузку артефактов; в расписании остаток очереди
     # попадёт в следующий запуск. Первому снимку даём всё доступное окно.
     budget = int(ENV.get("CI_JOB_TIMEOUT", 10800)) - 900
@@ -210,9 +169,7 @@ def main():
         print(f"Проверка {sha}, в очереди {len(pending)}", flush=True)
         s = snapshot(repo, sha, methods)
         api(f"packages/generic/{PACKAGE}/{sha}/snapshot.json", json.dumps(s, ensure_ascii=False).encode())
-        history[sha] = s
         del pending[sha]
-        render(history, pending)
         longest = max(longest, time.monotonic() - now)
 
 
